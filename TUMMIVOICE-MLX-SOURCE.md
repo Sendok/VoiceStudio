@@ -5,7 +5,7 @@ This source offer corresponds to VoiceStudio base commit `32a56551e0058f9000b714
 ## Reproduction
 
 - Python: 3.11 on Apple Silicon/macOS 14 or later.
-- Runtime dependency closure: `backend/engines/voxcpm2_subprocess/tummivoice-mlx-runtime-macos-arm64.lock` (hash-pinned; `mlx-audio==0.6.10`).
+- Runtime dependency closure: `backend/engines/voxcpm2_subprocess/tummivoice-mlx-voicestudio-macos-arm64.lock` (complete hash-pinned 79-distribution environment export; includes VoiceStudio service and `mlx-audio==0.6.10`).
 - Model: `mlx-community/VoxCPM2-4bit`, immutable revision `dc9e5c187858da5f4a13dc4c247e297339216381`.
 - Expected `model.safetensors` SHA-256: `25bddc99a7cc6d28214f12dd676ed0afa9b0a805d6477f85c275bb113cb8acee`.
 - Provision the snapshot locally, then set `OMNIVOICE_VOXCPM2_RUNTIME=mlx` and `OMNIVOICE_VOXCPM_MODEL` to that local directory. The backend refuses a missing local directory; inference does not download weights at request time.

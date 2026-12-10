@@ -218,14 +218,24 @@ def _load_model(stdout):
         return _MODEL
     _send(stdout, {"op": "progress", "stage": "loading_model", "percent": 0})
     with _heartbeating(stdout, "loading_model"):
-        from voxcpm import VoxCPM  # type: ignore[import-not-found]  # noqa: PLC0415
-
         checkpoint = os.environ.get("OMNIVOICE_VOXCPM_MODEL", _DEFAULT_CHECKPOINT)
-        device = _load_device()
-        extra = {"device": device} if device else {}
-        path = _with_retries(lambda: _checkpoint_path(checkpoint))
-        with _checkpoint_precision(path, device):
-            _MODEL = VoxCPM.from_pretrained(path, load_denoiser=False, optimize=False, **extra)
+        runtime = os.environ.get("OMNIVOICE_VOXCPM2_RUNTIME", "pytorch").strip().lower()
+        if runtime == "mlx":
+            if not os.path.isdir(checkpoint):
+                raise RuntimeError("MLX VoxCPM2 requires a pre-provisioned local model directory")
+            from mlx_audio.tts.utils import load_model  # noqa: PLC0415
+
+            _MODEL = load_model(model_path=checkpoint)
+        elif runtime == "pytorch":
+            from voxcpm import VoxCPM  # type: ignore[import-not-found]  # noqa: PLC0415
+
+            device = _load_device()
+            extra = {"device": device} if device else {}
+            path = _with_retries(lambda: _checkpoint_path(checkpoint))
+            with _checkpoint_precision(path, device):
+                _MODEL = VoxCPM.from_pretrained(path, load_denoiser=False, optimize=False, **extra)
+        else:
+            raise RuntimeError("Unsupported OMNIVOICE_VOXCPM2_RUNTIME")
     _send(stdout, {"op": "progress", "stage": "loading_model", "percent": 100})
     return _MODEL
 
@@ -388,6 +398,44 @@ def generation_kwargs(text: str, **options) -> dict:
     }
 
 
+def mlx_generation_kwargs(text: str, options: dict) -> dict:
+    """Translate the app-owned request into MLX-Audio VoxCPM2 parameters."""
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError("text is required")
+    ref_audio = options.get("ref_audio") or None
+    if ref_audio and _URL_RE.match(str(ref_audio)):
+        raise ValueError("ref_audio must be a local file path; URLs are not accepted")
+    ref_text = (options.get("ref_text") or "").strip() or None
+    if ref_audio and not ref_text:
+        raise ValueError("MLX voice cloning requires the reference transcript")
+    controls = []
+    instruct = options.get("instruct")
+    if instruct:
+        controls.append(str(instruct).strip())
+    inline = re.match(r"^\s*\(([^()]*)\)\s*(.*)$", text, re.DOTALL)
+    if inline:
+        controls.append(inline.group(1).strip())
+        text = inline.group(2)
+    instruct = ", ".join(value for value in controls if value) or None
+    try:
+        inference_timesteps = int(options.get("num_step", 10))
+    except (TypeError, ValueError):
+        inference_timesteps = 10
+    try:
+        cfg_value = float(options.get("guidance_scale", 2.0))
+    except (TypeError, ValueError):
+        cfg_value = 2.0
+    return {
+        "text": text,
+        "ref_audio": ref_audio,
+        "ref_text": ref_text,
+        "instruct": instruct,
+        "inference_timesteps": min(64, max(1, inference_timesteps)),
+        "cfg_value": max(2.0, cfg_value),
+        "max_tokens": min(4096, max(256, len(text) * 6)),
+    }
+
+
 def _handle_synthesize(msg: dict, stdout) -> None:
     """One synthesize request. The mapping mirrors VoxCPM2Backend.generate."""
     text = msg.get("text")
@@ -399,15 +447,27 @@ def _handle_synthesize(msg: dict, stdout) -> None:
             "ref_audio must be a local file path; URLs are not accepted (local-first)."
         )
     model = _load_model(stdout)
+    runtime = os.environ.get("OMNIVOICE_VOXCPM2_RUNTIME", "pytorch").strip().lower()
     if msg.get("seed") is not None:
-        import torch  # noqa: PLC0415
+        if runtime == "mlx":
+            import mlx.core as mx  # noqa: PLC0415
 
-        torch.manual_seed(int(msg["seed"]))
+            mx.random.seed(int(msg["seed"]))
+        else:
+            import torch  # noqa: PLC0415
+
+            torch.manual_seed(int(msg["seed"]))
     options = {key: value for key, value in msg.items() if key != "text"}
     with _heartbeating(stdout, "generating"):
-        wav = model.generate(**generation_kwargs(text, **options))
+        if runtime == "mlx":
+            result = next(model.generate(**mlx_generation_kwargs(text, options)))
+            wav = result.audio
+            sample_rate = int(getattr(result, "sample_rate", VOXCPM2_SAMPLE_RATE))
+        else:
+            wav = model.generate(**generation_kwargs(text, **options))
+            sample_rate = _sample_rate(model)
     audio_format = msg.get("audio_format", "s16le")
-    pcm_b64, n_samples = _to_pcm_b64(_at_engine_rate(wav, _sample_rate(model)), audio_format)
+    pcm_b64, n_samples = _to_pcm_b64(_at_engine_rate(wav, sample_rate), audio_format)
     _send(stdout, {
         "op": "audio",
         "audio_pcm_b64": pcm_b64,
